@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pulse</title>
+<style>
+  :root { --bg: #0b0b0d; --panel: #151517; --line: #2a2926; --text: #e9e5da; --muted: #9a958a; --gold: #d4b05e; --bad: #e07a6a; --good: #7fbf8e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 system-ui, "Segoe UI", sans-serif; }
+  main { max-width: 860px; margin: 0 auto; padding: 48px 20px 80px; }
+  h1 { font: 600 34px/1.15 Georgia, serif; color: var(--gold); margin: 0 0 20px; }
+  h2 { font: 600 18px/1.2 Georgia, serif; margin: 0 0 14px; }
+  .banner { border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; font: 600 20px/1.3 Georgia, serif; background: var(--panel); }
+  .banner.up { border-color: var(--good); color: var(--good); }
+  .banner.down { border-color: var(--bad); color: var(--bad); }
+  .monitor, form { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px 20px; margin-top: 14px; }
+  .head { display: flex; align-items: center; gap: 10px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+  .dot.up { background: var(--good); }
+  .dot.down { background: var(--bad); }
+  .name { font-weight: 600; }
+  .url { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+  .bars { display: grid; grid-template-columns: repeat(24, 1fr); gap: 3px; margin: 14px 0 6px; }
+  .bar { height: 30px; border-radius: 3px; background: var(--line); }
+  .bar.ok { background: var(--good); }
+  .bar.some { background: var(--gold); }
+  .bar.fail { background: var(--bad); }
+  .scale { display: flex; justify-content: space-between; color: var(--muted); font-size: 12px; }
+  .stats { display: flex; flex-wrap: wrap; gap: 6px 22px; margin-top: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .stats strong { color: var(--text); font-weight: 600; }
+  .stats .problem { color: var(--bad); }
+  button, input { font: inherit; border-radius: 8px; border: 1px solid var(--line); padding: 9px 12px; }
+  input { background: var(--bg); color: var(--text); display: block; width: 100%; margin-top: 4px; }
+  label { display: block; color: var(--muted); font-size: 13px; }
+  :focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+  button { background: var(--gold); color: #17140c; border-color: var(--gold); font-weight: 600; cursor: pointer; }
+  button.quiet { background: none; color: var(--muted); border-color: var(--line); font-weight: 400; padding: 4px 10px; }
+  .row { display: grid; grid-template-columns: 1fr 2fr 120px; gap: 10px; margin-bottom: 14px; }
+  .error { color: var(--bad); min-height: 22px; margin: 8px 0 0; }
+  .muted { color: var(--muted); }
+  @media (max-width: 640px) { .row { grid-template-columns: 1fr; } .url { display: none; } }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="pageName">Service status</h1>
+  <div class="banner" id="banner" role="status">Loading...</div>
+  <div id="monitors"></div>
+  <p class="muted" id="updated"></p>
+
+  <form id="form">
+    <h2>Add a monitor</h2>
+    <div class="row">
+      <label>Name <input id="name" required maxlength="80" placeholder="Website"></label>
+      <label>URL <input id="url" type="url" required placeholder="https://example.com"></label>
+      <label>Every (seconds) <input id="interval" type="number" min="30" max="86400" value="60" required></label>
+    </div>
+    <button>Add monitor</button>
+    <p class="error" id="error" role="alert"></p>
+  </form>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  // Build an element from data without ever parsing HTML.
+  function el(tag, props, ...children) {
+    const node = Object.assign(document.createElement(tag), props);
+    node.append(...children);
+    return node;
+  }
+
+  async function api(path, method, body) {
+    const response = await fetch(path, {
+      method: method || "GET",
+      headers: body ? { "content-type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const data = response.status === 204 ? null : await response.json();
+    if (response.ok) return data;
+    const fields = Object.entries(data.fields || {}).map(([field, message]) => field + " " + message);
+    throw new Error(fields.join("; ") || data.error);
+  }
+
+  function stat(label, value, problem) {
+    return el("span", { className: problem ? "problem" : "" }, label + " ", el("strong", {}, value));
+  }
+
+  function bar(bucket, hoursAgo) {
+    const kind = bucket.total === 0 ? "" : bucket.failed === 0 ? "ok" : bucket.failed === bucket.total ? "fail" : "some";
+    const when = hoursAgo === 0 ? "the last hour" : hoursAgo + " to " + (hoursAgo + 1) + " hours ago";
+    const what = bucket.total === 0 ? "no checks" : bucket.failed + " of " + bucket.total + " checks failed";
+    const node = el("div", { className: "bar " + kind, title: when + ": " + what });
+    node.setAttribute("role", "img");
+    node.setAttribute("aria-label", when + ": " + what);
+    return node;
+  }
+
+  function card(monitor) {
+    const last = monitor.lastCheck;
+    const remove = el("button", { type: "button", className: "quiet", textContent: "Remove" });
+    remove.setAttribute("aria-label", "Remove " + monitor.name);
+    remove.onclick = async () => {
+      await api("/api/monitors/" + monitor.id, "DELETE");
+      load();
+    };
+    const check = el("button", { type: "button", className: "quiet", textContent: "Check now" });
+    check.setAttribute("aria-label", "Check " + monitor.name + " now");
+    check.onclick = async () => {
+      check.disabled = true;
+      await api("/api/monitors/" + monitor.id + "/check", "POST", {});
+      load();
+    };
+    const stats = el("div", { className: "stats" },
+      stat("Uptime (24h)", monitor.uptime24h === null ? "no data" : monitor.uptime24h + "%"),
+      stat("Average", monitor.avgMs === null ? "-" : monitor.avgMs + " ms"),
+      stat("95th percentile", monitor.p95Ms === null ? "-" : monitor.p95Ms + " ms"),
+    );
+    if (last && !last.ok) stats.append(stat("Last error", last.error, true));
+    return el("div", { className: "monitor" },
+      el("div", { className: "head" },
+        el("span", { className: "dot " + monitor.state, title: monitor.state }),
+        el("span", { className: "name" }, monitor.name),
+        el("span", { className: "url" }, monitor.url),
+        check,
+        remove,
+      ),
+      el("div", { className: "bars" }, ...monitor.bars.map((bucket, index) => bar(bucket, monitor.bars.length - 1 - index))),
+      el("div", { className: "scale" }, el("span", {}, "24 hours ago"), el("span", {}, "now")),
+      stats,
+    );
+  }
+
+  async function load() {
+    const status = await api("/api/status");
+    $("pageName").textContent = status.pageName;
+    document.title = status.pageName;
+    const down = status.monitors.filter((monitor) => monitor.state === "down").length;
+    const banner = $("banner");
+    if (status.monitors.length === 0) {
+      banner.textContent = "No monitors yet. Add one below.";
+      banner.className = "banner";
+    } else if (down === 0) {
+      banner.textContent = "All systems operational";
+      banner.className = "banner up";
+    } else {
+      banner.textContent = down + (down === 1 ? " service is down" : " services are down");
+      banner.className = "banner down";
+    }
+    $("monitors").replaceChildren(...status.monitors.map(card));
+    $("updated").textContent = "Updated " + new Date(status.generatedAt).toLocaleTimeString();
+  }
+
+  $("form").onsubmit = async (event) => {
+    event.preventDefault();
+    $("error").textContent = "";
+    try {
+      const monitor = await api("/api/monitors", "POST", {
+        name: $("name").value,
+        url: $("url").value,
+        intervalSeconds: Number($("interval").value),
+      });
+      $("form").reset();
+      await api("/api/monitors/" + monitor.id + "/check", "POST", {});
+    } catch (error) {
+      $("error").textContent = error.message;
+    }
+    load();
+  };
+
+  load();
+  setInterval(load, 15000);
+</script>
+</body>
+</html>
